@@ -18,6 +18,24 @@ use winreg::{HKCU, enums::KEY_SET_VALUE};
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE: &str = "EngineProjectLauncherRust";
 
+pub fn animations_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut enabled = windows::Win32::Foundation::BOOL(1);
+    // SPI_GETCLIENTAREAANIMATION writes a single BOOL. Honour Windows' Animation effects setting.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(std::ptr::from_mut(&mut enabled).cast()),
+            Default::default(),
+        )
+        .is_err()
+            || enabled.as_bool()
+    }
+}
+
 pub fn startup() -> bool {
     HKCU.open_subkey(RUN)
         .and_then(|k| k.get_value::<String, _>(VALUE))

@@ -1,4 +1,5 @@
 use crate::model::{Item, UE, UNITY, date};
+use crate::motion::Intro;
 use egui::*;
 use std::{
     collections::{HashMap, HashSet},
@@ -153,11 +154,24 @@ pub fn region(ui: &Ui, rect: Rect, salt: impl std::hash::Hash, title: &str) -> R
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
     response
 }
-pub fn nav(ui: &mut Ui, t: Theme, title: &str, symbol: &str, active: bool, primary: bool) -> bool {
+pub fn nav(
+    ui: &mut Ui,
+    t: Theme,
+    title: &str,
+    symbol: &str,
+    active: bool,
+    primary: bool,
+    intro: Intro,
+) -> bool {
     let (b, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::click());
-    response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, active, title));
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), active, title));
     let hot = response.hovered() || response.has_focus();
-    let p = ui.painter();
+    let progress = intro.button(b.top(), ui.ctx().content_rect().height());
+    let b = b.translate(vec2(-46. * (1. - progress), 0.));
+    let mut brush = ui.painter().clone();
+    brush.multiply_opacity(progress);
+    let p = &brush;
     let fill = if primary {
         if hot { c(0x4b90ff) } else { t.blue }
     } else if hot {
@@ -169,7 +183,18 @@ pub fn nav(ui: &mut Ui, t: Theme, title: &str, symbol: &str, active: bool, prima
     };
     p.rect_filled(b, 8, fill);
     if active {
-        p.rect_filled(r(b.left() + 1., b.top() + 10., 3., 22.), 2, t.blue);
+        let y = b.top() - ui.max_rect().top();
+        let y = if ui.style().animation_time > 0. {
+            ui.ctx()
+                .animate_value_with_time(ui.id().with("active-tab"), y, 0.165)
+        } else {
+            y
+        };
+        p.rect_filled(
+            r(b.left() + 1., ui.max_rect().top() + y + 10., 3., 22.),
+            2,
+            t.blue,
+        );
     }
     if response.has_focus() {
         p.rect_stroke(b, 8, (1., t.blue), StrokeKind::Inside);
@@ -345,7 +370,6 @@ pub fn card(
     engine: bool,
 ) -> Option<Action> {
     let p = ui.painter();
-    let (x, y, w, cy) = (b.left(), b.top(), b.width(), b.center().y);
     let id = (&item.full_path, &item.owning_plugin_id);
     let title = if item.is_secret {
         "Private project"
@@ -354,6 +378,15 @@ pub fn card(
     };
     let row = region(ui, b, (id, "card"), title);
     let hover = row.contains_pointer() || row.has_focus();
+    let lift = if ui.style().animation_time > 0. {
+        ui.ctx()
+            .animate_bool_with_time(row.id.with("lift"), hover, 0.105)
+            * 2.
+    } else {
+        0.
+    };
+    let b = b.translate(vec2(0., -lift));
+    let (x, y, w, cy) = (b.left(), b.top(), b.width(), b.center().y);
     p.rect(
         b,
         15,

@@ -35,6 +35,7 @@ impl Settings {
 pub struct Store {
     home: PathBuf,
     pub settings: Settings,
+    pub first_run: bool,
     _lock: File,
 }
 fn read<T: DeserializeOwned>(p: &Path) -> Result<T> {
@@ -101,6 +102,7 @@ impl Store {
             .context("The Rust launcher is already running or its data folder is locked.")?;
         let mut s = Store {
             settings: optional(&home.join(SETTINGS))?,
+            first_run: false,
             home,
             _lock: lock,
         };
@@ -136,6 +138,8 @@ impl Store {
                     ),
                 });
             }
+            // A saved empty library still belongs to a returning user.
+            s.first_run = !s.home.join(SETTINGS).try_exists()? && notice.is_none();
             s.save(&lib)?;
             s.save_settings()?;
             lib

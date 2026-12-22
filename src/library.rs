@@ -2,6 +2,7 @@ use crate::{
     app::{Launcher, Page, confirm},
     design::*,
     model::*,
+    motion::{Intro, Pose},
     platform,
 };
 use egui::*;
@@ -13,7 +14,15 @@ impl Launcher {
             return;
         };
         let before = self.filters.clone();
-        if nav(ui, t, "Back to library", "\u{e72b}", false, false) {
+        if nav(
+            ui,
+            t,
+            "Back to library",
+            "\u{e72b}",
+            false,
+            false,
+            Intro::DONE,
+        ) {
             self.show_filters = false;
         }
         ui.separator();
@@ -55,7 +64,7 @@ impl Launcher {
             self.reset_scroll = true;
         }
     }
-    pub fn grid(&mut self, ui: &mut Ui, id: &str, engines: bool) {
+    pub fn grid(&mut self, ui: &mut Ui, id: &str, engines: bool, slide: Pose) {
         let t = self.t;
         ui.horizontal(|ui| {
             let (b, btn) = ui.allocate_exact_size(vec2(99., 42.), Sense::click());
@@ -126,6 +135,9 @@ impl Launcher {
             }
         });
         ui.add_space(10.);
+        // The search bar is common to all grids. Only slide the results.
+        let mut results = slide.child(ui, ui.available_rect_before_wrap());
+        let ui = &mut results;
         if self.needs_filter {
             self.results = self.filters.indices(&self.lib, id, engines);
             self.needs_filter = false;

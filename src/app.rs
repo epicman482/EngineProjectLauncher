@@ -3,6 +3,7 @@ use crate::{
     design::*,
     forms::ScanForm,
     model::*,
+    motion::{self, Intro, Pose, Slide, Transition, Welcome},
     platform,
     scan::{self, Batch, Scan, Worker},
     store::Store,
@@ -49,6 +50,10 @@ pub struct Launcher {
     pub settings_tab: usize,
     pub autorun: bool,
     pub updater: update::Updater,
+    pub(crate) welcome: Option<Welcome>,
+    body_motion: Transition,
+    side_motion: Transition,
+    previous_menu: (bool, bool),
 }
 pub fn confirm(title: &str, body: &str) -> bool {
     rfd::MessageDialog::new()
@@ -64,6 +69,13 @@ impl Launcher {
         fonts(ctx);
         let t = Theme::new(store.settings.is_dark_mode);
         t.apply(ctx, store.settings.is_dark_mode);
+        if !platform::animations_enabled() {
+            ctx.style_mut(|style| style.animation_time = 0.);
+        }
+        let first = store.first_run
+            && lib.projects.is_empty()
+            && lib.engines.is_empty()
+            && lib.plugins.is_empty();
         let mut app = Self {
             t,
             lib,
@@ -89,10 +101,28 @@ impl Launcher {
             settings_tab: 0,
             autorun: platform::startup(),
             updater: update::Updater::default(),
+            welcome: None,
+            body_motion: Transition::default(),
+            side_motion: Transition::default(),
+            previous_menu: (false, false),
             store,
         };
         app.refresh();
+        if first {
+            app.start_welcome();
+        }
         app
+    }
+    pub(crate) fn start_welcome(&mut self) {
+        if self.scanning.is_some() {
+            return;
+        }
+        self.navigate(Page::Home);
+        self.form = ScanForm::new(false);
+        self.body_motion = Transition::default();
+        self.side_motion = Transition::default();
+        self.previous_menu = (false, false);
+        self.welcome = Some(Welcome::default());
     }
     pub fn feedback(&mut self, res: Result<()>) {
         if let Err(e) = res {
@@ -142,6 +172,15 @@ impl Launcher {
         self.feedback(self.store.save_settings());
     }
     pub fn navigate(&mut self, new: Page) {
+        if self.page != new {
+            self.body_motion.begin(match new {
+                Page::Detail(..) => Slide::Detail,
+                Page::Settings => Slide::Settings,
+                _ => Slide::Tab,
+            });
+        } else if matches!(new, Page::Home | Page::Grid(..)) {
+            return;
+        }
         self.show_filters = false;
         self.needs_filter = true;
         if !matches!(new, Page::Settings | Page::Scan) {
@@ -157,6 +196,13 @@ impl Launcher {
         self.page = new;
     }
     pub fn back(&mut self) {
+        if self.page != Page::Home {
+            self.body_motion.begin(if self.page == Page::Settings {
+                Slide::Tab
+            } else {
+                Slide::Back
+            });
+        }
         self.show_filters = false;
         self.needs_filter = true;
         self.page = self.history.pop().unwrap_or(Page::Home);
@@ -258,11 +304,24 @@ impl Launcher {
         }
         self.updater.poll(ctx);
     }
-    fn sidebar(&mut self, ui: &mut Ui) {
+    fn sidebar(&mut self, ui: &mut Ui, intro: Intro) {
         let t = self.t;
         ui.add_space(1.);
         ui.label(bold("Engine Project Launcher", 15.5));
         ui.add_space(12.);
+        let menu = (self.show_filters, self.page == Page::Settings);
+        if self.previous_menu != menu {
+            self.side_motion.begin(if menu.0 || menu.1 {
+                Slide::Filters
+            } else {
+                Slide::Library
+            });
+            self.previous_menu = menu;
+        }
+        let pose = self.side_motion.sample(ui.ctx());
+        let mut menu_ui = pose.child(ui, ui.available_rect_before_wrap());
+        menu_ui.multiply_opacity(intro.content_alpha());
+        let ui = &mut menu_ui;
         let busy = self.scanning.is_some();
         let avail = (ui.available_height() - if busy { 154. } else { 66. }).max(100.);
         ScrollArea::vertical()
@@ -271,7 +330,7 @@ impl Launcher {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.page == Page::Settings {
-                    if nav(ui, t, "Back", "\u{e72b}", false, false) {
+                    if nav(ui, t, "Back", "\u{e72b}", false, false, intro) {
                         self.back();
                     }
                     ui.add_space(6.);
@@ -284,8 +343,11 @@ impl Launcher {
                     .iter()
                     .enumerate()
                     {
-                        if nav(ui, t, title, symbol, self.settings_tab == i, false) {
-                            self.settings_tab = i
+                        if nav(ui, t, title, symbol, self.settings_tab == i, false, intro)
+                            && self.settings_tab != i
+                        {
+                            self.settings_tab = i;
+                            self.body_motion.begin(Slide::Tab);
                         }
                     }
                 } else if self.show_filters {
@@ -299,6 +361,7 @@ impl Launcher {
                         "\u{e80f}",
                         self.page == Page::Home,
                         false,
+                        intro,
                     ) {
                         self.navigate(Page::Home)
                     }
@@ -311,7 +374,7 @@ impl Launcher {
                             (true, "Versions", "\u{e81e}"),
                         ] {
                             let page = Page::Grid(id.clone(), engines);
-                            if nav(ui, t, label, symbol, self.page == page, false) {
+                            if nav(ui, t, label, symbol, self.page == page, false, intro) {
                                 self.navigate(page);
                             }
                         }
@@ -325,6 +388,7 @@ impl Launcher {
                             "\u{e710}",
                             self.page == Page::Scan && self.form.targeted,
                             false,
+                            intro,
                         ) {
                             self.open_scan(true)
                         }
@@ -357,7 +421,7 @@ impl Launcher {
                 ui.label(RichText::new(counts).size(13.));
             } else if !matches!(self.page, Page::Settings | Page::Scan)
                 && !self.show_filters
-                && nav(ui, t, "Deep Scan (All)", "\u{e8fe}", false, true)
+                && nav(ui, t, "Deep Scan (All)", "\u{e8fe}", false, true, intro)
             {
                 self.open_scan(false)
             }
@@ -365,7 +429,13 @@ impl Launcher {
     }
     fn shell(&mut self, ctx: &Context) {
         self.poll(ctx);
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        let welcome = self.welcome.is_some();
+        let intro = self.welcome.as_mut().map_or(Intro::DONE, |w| w.frame(ctx));
+        let t = self.t;
+        if intro.assembling(ctx, t) {
+            return;
+        }
+        if !welcome && ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.show_filters {
                 self.show_filters = false
             } else if !ctx.wants_keyboard_input() {
@@ -377,9 +447,8 @@ impl Launcher {
         {
             self.search_focus = true;
         }
-        let t = self.t;
         SidePanel::left("main")
-            .exact_width(220.)
+            .exact_width(motion::SIDEBAR)
             .resizable(false)
             .show_separator_line(false)
             .frame(
@@ -387,11 +456,41 @@ impl Launcher {
                     .fill(t.root)
                     .inner_margin(Margin::symmetric(14, 17)),
             )
-            .show(ctx, |ui| self.sidebar(ui));
+            .show(ctx, |ui| {
+                if welcome {
+                    ui.disable();
+                    ui.set_opacity(1.);
+                }
+                self.sidebar(ui, intro)
+            });
         CentralPanel::default()
             .frame(Frame::new().fill(t.root))
             .show(ctx, |ui| {
+                if welcome {
+                    ui.disable();
+                    ui.set_opacity(1.);
+                }
                 let bounds = ui.max_rect();
+                let corner = CornerRadius {
+                    nw: motion::RADIUS,
+                    ..Default::default()
+                };
+                ui.painter().rect_filled(
+                    r(
+                        bounds.left(),
+                        motion::TOP,
+                        bounds.width(),
+                        bounds.height() - motion::TOP,
+                    ),
+                    corner,
+                    t.panel,
+                );
+                ui.painter().rect_filled(
+                    r(bounds.left(), motion::TOP, bounds.width(), motion::HEADER),
+                    corner,
+                    t.header,
+                );
+                ui.multiply_opacity(intro.content_alpha());
                 let gear = r(bounds.right() - 47., 4., 32., 32.);
                 let button = region(ui, gear, "settings", "Settings");
                 if button.hovered() || button.has_focus() {
@@ -406,6 +505,7 @@ impl Launcher {
                     }
                 }
                 let mut title = match &self.page {
+                    Page::Home if welcome => "Welcome to EPL".to_string(),
                     Page::Home => "Dashboard".to_string(),
                     Page::Grid(id, e) => format!(
                         "{} {}",
@@ -428,20 +528,7 @@ impl Launcher {
                         ["General settings", "Appearance", "Updates"][self.settings_tab].into()
                     }
                 };
-                let corner = CornerRadius {
-                    nw: 20,
-                    ..Default::default()
-                };
-                ui.painter().rect_filled(
-                    r(bounds.left(), 40., bounds.width(), bounds.height() - 40.),
-                    corner,
-                    t.panel,
-                );
-                ui.painter().rect_filled(
-                    r(bounds.left(), 40., bounds.width(), 66.),
-                    corner,
-                    t.header,
-                );
+                let mut go_back = false;
                 let mut left = bounds.left() + 24.;
                 let mut right = bounds.right() - 24.;
                 if matches!(self.page, Page::Detail(..) | Page::Scan) {
@@ -458,11 +545,7 @@ impl Launcher {
                     );
                     icon(ui.painter(), back.center(), "\u{e72b}", 16., t.text);
                     left += 51.;
-                    if btn.on_hover_text("Back").clicked() {
-                        self.back();
-                        ctx.request_repaint();
-                        return;
-                    }
+                    go_back = btn.on_hover_text("Back").clicked();
                 }
                 if let Page::Grid(ref id, engines) = self.page {
                     if self.needs_filter {
@@ -524,6 +607,11 @@ impl Launcher {
                     font(27., "bold"),
                     t.text,
                 );
+                if welcome {
+                    // Keep the empty dashboard and its duplicate scan button
+                    // out of the way until the drive picker has closed.
+                    return;
+                }
                 let mut y = 127.;
                 if let Some(msg) = &self.message {
                     let rect = r(bounds.left() + 24., y, bounds.width() - 48., 38.);
@@ -557,14 +645,16 @@ impl Launcher {
                     bounds.width() - 48.,
                     bounds.height() - y - 20.,
                 );
-                let mut inner = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(area)
-                        .layout(Layout::top_down(Align::Min)),
-                );
-                inner.set_clip_rect(area.expand(2.));
+                let grid_tab = self.body_motion.is_tab() && matches!(self.page, Page::Grid(..));
+                let pose = self.body_motion.sample(ctx);
+                let mut inner = if grid_tab { Pose::STILL } else { pose }.child(ui, area);
                 if let Page::Grid(id, engines) = self.page.clone() {
-                    self.grid(&mut inner, &id, engines);
+                    self.grid(
+                        &mut inner,
+                        &id,
+                        engines,
+                        if grid_tab { pose } else { Pose::STILL },
+                    );
                 } else {
                     ScrollArea::vertical()
                         .id_salt(format!("{:?}-{}", self.page, self.settings_tab))
@@ -580,7 +670,17 @@ impl Launcher {
                             }
                         });
                 }
+                if go_back {
+                    self.back();
+                    ctx.request_repaint();
+                }
             });
+        if welcome && let Some(progress) = intro.prompt() {
+            self.welcome_prompt(ctx, progress);
+            if self.welcome.is_none() {
+                self.body_motion.begin(Slide::Tab);
+            }
+        }
     }
     pub fn open_detail(&mut self, ctx: &Context, i: usize, engine: bool) {
         let item = &self.lib.list(engine)[i];

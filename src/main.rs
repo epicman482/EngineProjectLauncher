@@ -6,6 +6,7 @@ mod forms;
 mod graphics;
 mod library;
 mod model;
+mod motion;
 mod platform;
 mod scan;
 mod store;

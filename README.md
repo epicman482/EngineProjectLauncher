@@ -1,14 +1,22 @@
-# Engine Project Launcher v2.0.0
+# Engine Project Launcher v2.0.1
 
 A Windows x64 project library written in Rust with egui, eframe and wgpu on DirectX 12. The executable contains the artwork and uses the Windows Segoe UI fonts.
 
 ## Running the launcher
 
-Download [EngineProjectLauncher.exe](https://github.com/epicman482/EngineProjectLauncher/releases/download/V2.0.0/EngineProjectLauncher.exe) and open it from a writable folder. A DirectX 12 capable Windows installation is required. The original WPF launcher can stay in its existing folder.
+Download [EngineProjectLauncher.exe](https://github.com/epicman482/EngineProjectLauncher/releases/download/V2.0.1/EngineProjectLauncher.exe) and open it from a writable folder. A DirectX 12 capable Windows installation is required. The original WPF launcher can stay in its existing folder.
 
 The first launch looks for `%LOCALAPPDATA%\EngineProjectLauncher\settings.json` and reads the original cache location. It imports the project, engine and custom plugin JSON files into a separate library. Import does not change the original files or the original startup entry. To import another folder, use **Settings → General → Import library**. Existing items with the same plugin ID and path take precedence.
 
 Rust settings and the default library live in `%LOCALAPPDATA%\EngineProjectLauncherRust`. The launcher keeps one instance per profile and replaces the library file atomically. **Move library** changes the location of `epl-library.json`. Keep a custom cache drive available at startup.
+
+## First launch and animations
+
+On a new profile with no previous library, the sidebar slides in, a blue line follows the corner across the header, and the navigation buttons appear in sequence. Choose drives or add folders in **Scan for projects** and select **Start scan**. Drives start unchecked. **Not now** opens the dashboard. The prompt stays dismissed on future launches even if the library remains empty.
+
+Click, press Space or press Esc to skip the intro. Esc also dismisses the scan prompt once it is open. **Settings → Appearance → Replay welcome animation** reopens the sequence without resetting the library.
+
+Switching tabs slides the content in from the right while the header and shared search controls stay in place. Details, filters and settings have their own transitions. The launcher reads the Windows **Animation effects** preference at startup. With effects off, the scan prompt and page changes appear immediately.
 
 ## Using the library
 
@@ -23,7 +31,7 @@ Rust settings and the default library live in `%LOCALAPPDATA%\EngineProjectLaunc
 
 **Settings → Updates → Check for updates** requests the [latest stable GitHub release](https://github.com/epicman482/EngineProjectLauncher/releases/latest). Only newer semantic versions are offered. Select **Download** and then **Install and restart**. The launcher verifies the byte count, GitHub-provided SHA-256 digest and embedded Windows product version. The digest checks transfer integrity. The release repository is the source of trust.
 
-The updater keeps the old executable beside the new one as `EngineProjectLauncher.v2.0.0.bak` when upgrading from this build. If necessary, close the app, move the newer executable aside, and rename that backup to `EngineProjectLauncher.exe`. No project data is stored in the executable.
+The updater keeps the old executable beside the new one as `EngineProjectLauncher.v2.0.1.bak` when upgrading from this build. If necessary, close the app, move the newer executable aside, and rename that backup to `EngineProjectLauncher.exe`. No project data is stored in the executable.
 
 ## Development and packaging
 
@@ -35,11 +43,12 @@ cargo fmt --all -- --check
 cargo clippy --locked --release --all-targets -- -D warnings
 cargo test --locked --release
 cargo test --locked --release capture_ui -- --ignored
+cargo test --locked --release capture_motion -- --ignored
 cargo test --locked --release live_check -- --ignored --nocapture
 .\package.ps1
 ```
 
-The optional capture test renders synthetic data into `screenshots` through DirectX 12. The live test contacts the public release API without installing an update. Other tests use temporary libraries, synthetic project trees and disposable binaries.
+The optional capture tests render synthetic data into `screenshots` through DirectX 12. Set `EPL_CAPTURE_SEQUENCE=1` to have `capture_motion` render the full 50 fps sequence into `target/intro`. The live test contacts the public release API without installing an update. Other tests use temporary libraries, synthetic project trees and disposable binaries.
 
-For a new release, update the version in `Cargo.toml`, refresh `Cargo.lock`, run the tests, and build with `package.ps1`. Attach the resulting standalone `dist\EngineProjectLauncher.exe` to the matching stable release, for example `v2.0.1`. Keep the asset name unchanged and mark that release latest. Packaging does not publish to GitHub.
+For a new release, update the version in `Cargo.toml`, refresh `Cargo.lock`, run the tests, and build with `package.ps1`. Attach the resulting standalone `dist\EngineProjectLauncher.exe` to the matching stable release, for example `V2.0.2`. Keep the asset name unchanged and mark that release latest. Packaging does not publish to GitHub.
 

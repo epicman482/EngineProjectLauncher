@@ -155,6 +155,7 @@ fn legacy_import_roundtrip_and_move() {
         &serde_json::to_string(&vec![custom()]).unwrap(),
     );
     let (mut store, mut lib, _) = Store::open(base.path()).unwrap();
+    assert!(!store.first_run);
     assert!(!store.settings.is_dark_mode);
     assert_eq!(lib.projects[0].linked, Some(0));
     assert_eq!(lib.plugins.len(), 1);
@@ -276,6 +277,138 @@ fn frame(
         |ctx| app.render_test(ctx),
     )
 }
+fn timed(ctx: &Context, app: &mut Launcher, time: f64, events: Vec<Event>) -> egui::FullOutput {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1270., 720.))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        },
+        |ctx| app.render_test(ctx),
+    )
+}
+fn find_text(out: &egui::FullOutput, text: &str) -> Option<Pos2> {
+    out.shapes.iter().find_map(|s| {
+        if let egui::Shape::Text(label) = &s.shape
+            && label.galley.text() == text
+        {
+            return Some(label.pos + label.galley.size() * 0.5);
+        }
+        None
+    })
+}
+
+#[test]
+fn welcome_once_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, lib, notice) = Store::open(dir.path()).unwrap();
+    assert!(store.first_run);
+    let ctx = Context::default();
+    let mut app = Launcher::new(&ctx, store, lib, notice);
+    ctx.style_mut(|s| s.animation_time = 0.1);
+    let first = timed(&ctx, &mut app, 10., vec![]);
+    assert!(find_text(&first, "Dashboard").is_none());
+    let buttons = timed(&ctx, &mut app, 11., vec![]);
+    assert!(find_text(&buttons, "Home Dashboard").is_some());
+    assert!(find_text(&buttons, "Scan for projects").is_none());
+    timed(&ctx, &mut app, 11.3, vec![]);
+    let out = timed(&ctx, &mut app, 11.6, vec![]);
+    assert!(app.form.paths.iter().all(|(_, checked)| !checked));
+    let start = find_text(&out, "Start scan").unwrap();
+    click(&ctx, &mut app, start.x, start.y);
+    assert!(app.welcome.is_some() && app.scanning.is_none());
+    let skip = find_text(&out, "Not now").unwrap();
+    click(&ctx, &mut app, skip.x, skip.y);
+    assert!(app.welcome.is_none() && app.scanning.is_none());
+    assert_eq!(app.page, Page::Home);
+    drop(app);
+    let (store, lib, notice) = Store::open(dir.path()).unwrap();
+    assert!(!store.first_run);
+    let ctx = Context::default();
+    let mut app = Launcher::new(&ctx, store, lib, notice);
+    assert!(app.welcome.is_none());
+    ctx.style_mut(|s| s.animation_time = 0.);
+    app.navigate(Page::Settings);
+    app.settings_tab = 1;
+    let out = timed(&ctx, &mut app, 0., vec![]);
+    let replay = find_text(&out, "Replay welcome animation").unwrap();
+    click(&ctx, &mut app, replay.x, replay.y);
+    let out = timed(&ctx, &mut app, 0.1, vec![]);
+    assert!(app.welcome.is_some() && find_text(&out, "Scan for projects").is_some());
+    assert!(app.scanning.is_none());
+}
+
+#[test]
+fn welcome_skip_and_scan_selected_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    touch(project.path(), "Demo/Demo.uproject", "{}");
+    let (store, lib, notice) = Store::open(dir.path()).unwrap();
+    let ctx = Context::default();
+    let mut app = Launcher::new(&ctx, store, lib, notice);
+    ctx.style_mut(|s| s.animation_time = 0.1);
+    timed(&ctx, &mut app, 0., vec![]);
+    let escape = || Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    timed(&ctx, &mut app, 0.12, vec![escape()]);
+    let out = timed(&ctx, &mut app, 0.14, vec![]);
+    assert!(find_text(&out, "Scan for projects").is_some());
+    timed(&ctx, &mut app, 0.16, vec![escape()]);
+    assert!(app.welcome.is_none() && app.scanning.is_none());
+    app.start_welcome();
+    app.form.paths = vec![(project.path().to_owned(), true)];
+    timed(&ctx, &mut app, 0.2, vec![]);
+    timed(&ctx, &mut app, 1.8, vec![]);
+    let out = timed(&ctx, &mut app, 1.9, vec![]);
+    let start = find_text(&out, "Start scan").unwrap();
+    click(&ctx, &mut app, start.x, start.y);
+    assert!(app.welcome.is_none());
+    let timeout = std::time::Instant::now();
+    while app.scanning.is_some() {
+        assert!(timeout.elapsed() < std::time::Duration::from_secs(5));
+        frame(&ctx, &mut app, 1270., 720., vec![]);
+        std::thread::yield_now();
+    }
+    assert_eq!(app.lib.projects.len(), 1);
+    assert_eq!(app.lib.projects[0].name, "Demo");
+}
+
+#[test]
+fn stationary_title_and_search_during_tab_slide() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _, _) = Store::open(dir.path()).unwrap();
+    let ctx = Context::default();
+    let mut app = Launcher::new(&ctx, store, sample(100), None);
+    ctx.style_mut(|s| s.animation_time = 0.1);
+    timed(&ctx, &mut app, 0., vec![]);
+    app.navigate(Page::Grid(UE.into(), false));
+    let first = timed(&ctx, &mut app, 0.01, vec![]);
+    let middle = timed(&ctx, &mut app, 0.07, vec![]);
+    let end = timed(&ctx, &mut app, 0.2, vec![]);
+    for text in ["Unreal Engine Projects", "Filters"] {
+        let pos = find_text(&first, text).unwrap();
+        assert_eq!(find_text(&middle, text), Some(pos));
+        assert_eq!(find_text(&end, text), Some(pos));
+    }
+    let start = find_text(&first, "Ashfall").unwrap();
+    let mid = find_text(&middle, "Ashfall").unwrap();
+    let stop = find_text(&end, "Ashfall").unwrap();
+    assert!(start.x > mid.x && mid.x > stop.x);
+    assert_eq!(start.y, stop.y);
+    assert!((start.x - stop.x - 16.).abs() < 1.);
+    app.navigate(Page::Grid(UE.into(), false));
+    assert_eq!(
+        find_text(&timed(&ctx, &mut app, 0.3, vec![]), "Ashfall"),
+        Some(stop)
+    );
+}
+
 fn click(ctx: &Context, app: &mut Launcher, x: f32, y: f32) {
     let pos = pos2(x, y);
     for pressed in [true, false] {
@@ -357,6 +490,7 @@ fn capture_ui() {
             sample(if name == "welcome" { 0 } else { 100 }),
             None,
         );
+        ctx.style_mut(|s| s.animation_time = 0.);
         match name {
             "welcome" => app.lib = Catalog::default(),
             "dashboard" => (),
@@ -379,6 +513,45 @@ fn capture_ui() {
             out.append(frame(&ctx, &mut app, w as f32, h as f32, vec![]));
         }
         crate::graphics::capture(&ctx, out, w, h, &format!("screenshots/{name}.png"));
+    }
+}
+
+#[test]
+#[ignore = "Renders the first-run sequence on DirectX 12"]
+fn capture_motion() {
+    fs::create_dir_all("screenshots").unwrap();
+    let frames: Vec<_> = if std::env::var_os("EPL_CAPTURE_SEQUENCE").is_some() {
+        fs::create_dir_all("target/intro").unwrap();
+        (0..=75)
+            .map(|i| (format!("target/intro/{i:03}.png"), i as f64 / 50.))
+            .collect()
+    } else {
+        [
+            ("rail", 0.2),
+            ("corner", 0.49),
+            ("header", 0.61),
+            ("buttons", 0.95),
+            ("dialog", 1.6),
+        ]
+        .map(|(name, time)| (format!("screenshots/intro-{name}.png"), time))
+        .into()
+    };
+    for (path, time) in frames {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, lib, notice) = Store::open(dir.path()).unwrap();
+        let ctx = Context::default();
+        let mut app = Launcher::new(&ctx, store, lib, notice);
+        app.form.paths = vec![
+            ("C:\\".into(), false),
+            ("D:\\".into(), false),
+            ("E:\\".into(), false),
+        ];
+        ctx.style_mut(|s| s.animation_time = 0.1);
+        let mut out = timed(&ctx, &mut app, 0., vec![]);
+        for _ in 0..3 {
+            out.append(timed(&ctx, &mut app, time, vec![]));
+        }
+        crate::graphics::capture(&ctx, out, 1270, 720, &path);
     }
 }
 

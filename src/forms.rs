@@ -1,0 +1,354 @@
+use crate::model::Plugin;
+use crate::{
+    app::{Launcher, Page, confirm},
+    design::Theme,
+    design::*,
+    model::*,
+    platform,
+    scan::{self, Scan},
+    store,
+};
+use anyhow::{Result, ensure};
+use egui::*;
+use std::{path::PathBuf, time::SystemTime};
+#[derive(Default)]
+pub struct ScanForm {
+    pub targeted: bool,
+    pub target: String,
+    pub engines: bool,
+    pub plugin: Plugin,
+    pub paths: Vec<(PathBuf, bool)>,
+}
+impl Launcher {
+    pub fn open_scan(&mut self, targeted: bool) {
+        if self.scanning.is_some() {
+            return;
+        }
+        self.form = ScanForm {
+            targeted,
+            target: if targeted { String::new() } else { UE.into() },
+            engines: !targeted,
+            paths: platform::drives().into_iter().map(|p| (p, false)).collect(),
+            ..Default::default()
+        };
+        self.navigate(Page::Scan);
+    }
+    pub(crate) fn begin_scan(&mut self, ctx: &Context) -> Result<()> {
+        let f = &self.form;
+        let roots: Vec<_> = f
+            .paths
+            .iter()
+            .filter(|(_, v)| *v)
+            .map(|(p, _)| p.clone())
+            .collect();
+        ensure!(!roots.is_empty(), "Select a drive or add a folder first.");
+        let mut plan = Scan {
+            roots,
+            target: f.targeted.then(|| f.target.clone()),
+            engines: f.engines,
+            plugins: self.lib.plugins.clone(),
+        };
+        if f.targeted && f.target.is_empty() {
+            let mut p = f.plugin.clone();
+            p.engine_name = p.engine_name.trim().into();
+            p.target_extension = format!(
+                ".{}",
+                p.target_extension
+                    .trim()
+                    .trim_start_matches('.')
+                    .to_lowercase()
+            );
+            p.target_engine_executable = p.target_engine_executable.trim().to_owned();
+            p.can_scan_for_engines = f.engines;
+            p.plugin_id = format!(
+                "custom_{:032x}",
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)?
+                    .as_nanos()
+            );
+            p.validate()?;
+            ensure!(
+                !self
+                    .lib
+                    .types()
+                    .iter()
+                    .any(|(_, name)| name.eq_ignore_ascii_case(&p.engine_name)),
+                "An application with this name already exists."
+            );
+            plan.target = Some(p.plugin_id.clone());
+            plan.plugins.push(p);
+        }
+        let thread = plan.clone();
+        self.progress = "Preparing scan…".into();
+        self.message = None;
+        self.scanning = Some((
+            plan,
+            scan::worker(ctx, move |flag, report| thread.run(flag, report)),
+        ));
+        self.back();
+        ctx.request_repaint();
+        Ok(())
+    }
+    pub fn scan_form(&mut self, ui: &mut Ui) {
+        let t = self.t;
+        let f = &mut self.form;
+        ui.spacing_mut().item_spacing.y = 7.;
+        if f.targeted {
+            section(ui, t, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(bold("Application", 17.));
+                    let title = if f.target.is_empty() {
+                        "Custom application"
+                    } else {
+                        self.lib.engine_name(&f.target)
+                    };
+                    ComboBox::from_id_salt("plugin")
+                        .selected_text(title)
+                        .width(275.)
+                        .show_ui(ui, |ui| {
+                            for (id, title) in self.lib.types() {
+                                if ui.selectable_value(&mut f.target, id, title).clicked() {
+                                    f.engines = true
+                                }
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut f.target,
+                                    String::new(),
+                                    "Custom application",
+                                )
+                                .clicked()
+                            {
+                                f.engines = false
+                            }
+                        });
+                });
+                if f.target.is_empty() {
+                    ui.columns(2, |cols| {
+                        let p = &mut f.plugin;
+                        cols[0].label("Application name");
+                        edit(&mut cols[0], &mut p.engine_name, "Blender");
+                        cols[0].label("Project file extension");
+                        edit(&mut cols[0], &mut p.target_extension, ".blend");
+                        cols[0].horizontal_wrapped(|ui| {
+                            if ui.button("Choose thumbnail").clicked()
+                                && let Some(file) = rfd::FileDialog::new()
+                                    .add_filter("Image", &["png", "jpg", "jpeg", "bmp"])
+                                    .pick_file()
+                            {
+                                p.thumbnail_path = text(&file);
+                                self.images.reset();
+                            }
+                            if !p.thumbnail_path.is_empty() && ui.button("Clear").clicked() {
+                                p.thumbnail_path.clear()
+                            }
+                        });
+                        let preview = Item {
+                            name: if p.engine_name.is_empty() {
+                                "My project".into()
+                            } else {
+                                format!("My {} project", p.engine_name)
+                            },
+                            owning_plugin_id: "preview".into(),
+                            display_thumbnail: p.thumbnail_path.clone(),
+                            engine_version: if p.engine_name.is_empty() {
+                                "Custom".into()
+                            } else {
+                                p.engine_name.clone()
+                            },
+                            ..Default::default()
+                        };
+                        cols[1].label(bold("Preview", 15.));
+                        let (b, _) = cols[1].allocate_exact_size(
+                            vec2(cols[1].available_width().min(330.), CARD_H),
+                            Sense::hover(),
+                        );
+                        cols[1].set_opacity(1.0);
+                        card(&cols[1], t, &mut self.images, b, &preview, false);
+                    });
+                }
+                let allowed = f.target.is_empty()
+                    || matches!(f.target.as_str(), UE | UNITY)
+                    || self
+                        .lib
+                        .plugins
+                        .iter()
+                        .any(|p| p.plugin_id == f.target && p.can_scan_for_engines);
+                if !allowed {
+                    f.engines = false
+                }
+                ui.add_enabled(
+                    allowed,
+                    Checkbox::new(&mut f.engines, "Also scan for installed editors"),
+                );
+                if f.engines && f.target.is_empty() {
+                    ui.label("Editor executable name");
+                    edit(ui, &mut f.plugin.target_engine_executable, "blender.exe");
+                }
+            });
+        }
+        section(ui, t, |ui| {
+            ui.label(bold("Where to search", 18.));
+            if !f.targeted {
+                caption(
+                    ui,
+                    t,
+                    "Search the selected locations for projects and editors across all active applications.",
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (p, selected) in &mut f.paths {
+                    ui.checkbox(selected, text(p));
+                }
+                if ui.button("+  Add folder").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    if let Some((_, v)) = f.paths.iter_mut().find(|(p, _)| *p == dir) {
+                        *v = true
+                    } else {
+                        f.paths.push((dir, true))
+                    }
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Cancel").clicked() {
+                self.back()
+            }
+            if ui.add(primary("Start scan", t.blue)).clicked() {
+                let result = self.begin_scan(ui.ctx());
+                self.feedback(result);
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.link("Change library folder").clicked() {
+                self.move_cache()
+            }
+            ui.add(
+                Label::new(RichText::new(text(&self.store.dir())).color(t.dim).small()).truncate(),
+            );
+        });
+    }
+    fn move_cache(&mut self) {
+        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+            match self.store.relocate(&folder, &self.lib) {
+                Ok(()) => self.message = Some("Library folder updated.".into()),
+                Err(e) => self.message = Some(format!("{e:#}")),
+            }
+        }
+    }
+    pub fn import(&mut self) {
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Choose an Engine Project Launcher cache folder")
+            .pick_folder()
+        {
+            let mut next = self.lib.clone();
+            let before = (next.projects.len(), next.engines.len());
+            let result = store::legacy(&folder).and_then(|lib| next.import(lib));
+            if let Err(e) = result {
+                self.message = Some(format!("Import failed. {e:#}"))
+            } else if self.commit(next) {
+                self.message = Some(format!(
+                    "Added {} projects and {} editors. Existing entries kept.",
+                    self.lib.projects.len() - before.0,
+                    self.lib.engines.len() - before.1
+                ))
+            }
+        }
+    }
+    pub fn settings(&mut self, ui: &mut Ui) {
+        let t = self.t;
+        match self.settings_tab {
+            1 => section(ui, t, |ui| {
+                ui.label(bold("Theme", 19.));
+                let dark = &mut self.store.settings.is_dark_mode;
+                let before = *dark;
+                ui.horizontal(|ui| {
+                    ui.radio_value(dark, true, "Dark");
+                    ui.radio_value(dark, false, "Light");
+                });
+                if before != *dark {
+                    self.t = Theme::new(*dark);
+                    self.t.apply(ui.ctx(), *dark);
+                    self.save_settings();
+                }
+            }),
+            2 => {
+                self.updater.show(
+                    ui,
+                    t,
+                    self.scanning.is_none() && self.pending_save.is_none(),
+                );
+            }
+            _ => {
+                section(ui, t, |ui| {
+                    ui.label(bold("Library location", 18.));
+                    ui.add(Label::new(text(&self.store.dir())).selectable(true).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Open folder").clicked() {
+                            self.feedback(platform::browse(&self.store.dir()))
+                        }
+                        if ui.button("Move library").clicked() {
+                            self.move_cache()
+                        }
+                        if ui
+                            .add_enabled(self.scanning.is_none(), Button::new("Import library"))
+                            .on_hover_text("Choose a WPF or Rust library folder")
+                            .clicked()
+                        {
+                            self.import()
+                        }
+                    });
+                    if ui
+                        .checkbox(&mut self.autorun, "Launch when Windows starts")
+                        .changed()
+                        && let Err(e) = platform::set_startup(self.autorun)
+                    {
+                        self.message = Some(format!("{e:#}"));
+                        self.autorun = platform::startup();
+                    }
+                });
+                ui.add_enabled_ui(self.scanning.is_none(),|ui|{
+                    section(ui,t,|ui|{
+                        ui.label(bold("Manage cached listings",18.));
+                        caption(ui,t,"Clearing a listing removes its saved details. Project files stay on disk.");
+                        for drive in self.lib.cache_roots(){
+                            ui.horizontal_wrapped(|ui|{
+                                ui.label(bold(&drive,15.));
+                                if ui.button("Clear drive").clicked() && confirm("Clear drive listings?",&format!("Remove cached listings on {drive}?")){
+                                    let mut next=self.lib.clone();
+                                    next.projects.retain(|i|!inside(&i.full_path,&drive));next.engines.retain(|i|!inside(&i.full_path,&drive));self.reset_cache(next);
+                                }
+                            });
+                        }
+                        ui.separator();
+                        for (id,name) in self.lib.types(){
+                            ui.horizontal_wrapped(|ui|{
+                                ui.add_sized([178.,34.],Label::new(bold(&name,15.)).truncate());
+                                let clear=ui.button("Clear listings").clicked();
+                                let uninstall=!matches!(id.as_str(),UE|UNITY)&&ui.button(RichText::new("Remove plugin").color(t.red)).clicked();
+                                if (clear||uninstall)&&confirm("Confirm library change",&format!("Remove all {name} listings{}?",if uninstall{" and its plugin"}else{""})){
+                                    let mut next=self.lib.clone();
+                                    next.projects.retain(|i|i.owning_plugin_id!=id);next.engines.retain(|i|i.owning_plugin_id!=id);
+                                    if uninstall{next.plugins.retain(|p|p.plugin_id!=id);}
+                                    self.reset_cache(next);
+                                }
+                            });
+                        }
+                        ui.separator();
+                        if ui.button(RichText::new("Reset Rust library").color(t.red)).clicked() && confirm("Reset library?","Remove all saved listings, tags, favourites and custom plugins from the Rust launcher?"){
+                            self.reset_cache(Catalog::default())
+                        }
+                    });
+                });
+            }
+        }
+    }
+    fn reset_cache(&mut self, next: Catalog) {
+        if self.commit(next) {
+            self.history.clear();
+            self.images.reset();
+            self.message = Some("Library updated.".into());
+        }
+    }
+}

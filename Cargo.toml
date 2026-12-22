@@ -1,0 +1,41 @@
+[package]
+name = "engine-project-launcher"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[[bin]]
+name = "EngineProjectLauncher"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+eframe = { version = "=0.33.3", default-features = false, features = ["wgpu","default_fonts","accesskit"] }
+egui = "=0.33.3"
+image = {version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+rfd = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+wgpu = {version = "27", default-features = false, features = ["dx12","wgsl","std"]}
+winreg = "0.56"
+windows = { version = "0.58", features = ["Win32_Foundation","Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_Storage_FileSystem"] }
+semver = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+egui-wgpu = { version = "=0.33.3", default-features = false }
+
+[profile.release]
+strip = true
+opt-level = 3
+
+[profile.dev]
+debug = 0
+
+[build-dependencies]
+winresource = "0.1"
+

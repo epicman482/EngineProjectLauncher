@@ -5,7 +5,8 @@ use crate::{
     model::*,
     motion::{self, Intro, Pose, Slide, Transition, Welcome},
     platform,
-    scan::{self, Batch, Scan, Worker},
+    scan::{self, Batch, DriveStats, Scan, ScanEvent, Worker},
+    scan_card::{self, ScanCard},
     store::Store,
     update,
 };
@@ -42,15 +43,16 @@ pub struct Launcher {
     pub recents: Vec<usize>,
     pub search_focus: bool,
     pub form: ScanForm,
-    pub scanning: Option<(Scan, Worker<Batch>)>,
-    pub progress: String,
+    pub scanning: Option<(Scan, Worker<Batch, ScanEvent>)>,
+    pub progress: ScanCard,
     pub size_task: Option<Worker<String>>,
     pub size: String,
     pub tags: String,
     pub settings_tab: usize,
     pub autorun: bool,
     pub updater: update::Updater,
-    pub(crate) welcome: Option<Welcome>,
+    pub(crate) startup: Option<Welcome>,
+    pub(crate) welcome_prompt_open: bool,
     body_motion: Transition,
     side_motion: Transition,
     previous_menu: (bool, bool),
@@ -94,14 +96,15 @@ impl Launcher {
             search_focus: false,
             form: ScanForm::default(),
             scanning: None,
-            progress: String::new(),
+            progress: ScanCard::default(),
             size_task: None,
             size: String::new(),
             tags: String::new(),
             settings_tab: 0,
             autorun: platform::startup(),
             updater: update::Updater::default(),
-            welcome: None,
+            startup: Some(Welcome::default()),
+            welcome_prompt_open: false,
             body_motion: Transition::default(),
             side_motion: Transition::default(),
             previous_menu: (false, false),
@@ -122,7 +125,8 @@ impl Launcher {
         self.body_motion = Transition::default();
         self.side_motion = Transition::default();
         self.previous_menu = (false, false);
-        self.welcome = Some(Welcome::default());
+        self.startup = Some(Welcome::default());
+        self.welcome_prompt_open = true;
     }
     pub fn feedback(&mut self, res: Result<()>) {
         if let Err(e) = res {
@@ -196,16 +200,20 @@ impl Launcher {
         self.page = new;
     }
     pub fn back(&mut self) {
+        let destination = self.history.pop().unwrap_or(Page::Home);
         if self.page != Page::Home {
-            self.body_motion.begin(if self.page == Page::Settings {
-                Slide::Tab
-            } else {
-                Slide::Back
-            });
+            self.body_motion.begin(
+                if matches!(destination, Page::Home | Page::Grid(..)) || self.page == Page::Settings
+                {
+                    Slide::Tab
+                } else {
+                    Slide::Back
+                },
+            );
         }
         self.show_filters = false;
         self.needs_filter = true;
-        self.page = self.history.pop().unwrap_or(Page::Home);
+        self.page = destination;
         if !matches!(self.page, Page::Detail(..) | Page::Scan) {
             self.size_task = None;
         }
@@ -254,8 +262,9 @@ impl Launcher {
             }
         }
         if let Some((_, task)) = &self.scanning {
-            if let Some(msg) = task.status.try_iter().last() {
-                self.progress = msg
+            let now = ctx.input(|i| i.time);
+            for event in task.status.try_iter() {
+                self.progress.update(event, now);
             }
             let end = match task.rx.try_recv() {
                 Ok(r) => Some(r),
@@ -272,6 +281,7 @@ impl Launcher {
                     match result {
                         Err(e) => self.message = Some(format!("Scan stopped. {e:#}")),
                         Ok(batch) => {
+                            let total = DriveStats::snapshot(&batch, 100);
                             let mut msg = format!(
                                 "Found {} projects and {} editors in {} folders.",
                                 batch.found.projects.len(),
@@ -287,6 +297,7 @@ impl Launcher {
                             let mut next = self.lib.clone();
                             plan.merge(&mut next, batch);
                             if self.commit(next) {
+                                self.progress.complete(total, now);
                                 self.message = Some(msg);
                                 self.reset_scroll = true;
                                 // A rescan can reorder indices. Never keep an old detail selection.
@@ -311,131 +322,141 @@ impl Launcher {
         ui.add_space(12.);
         let menu = (self.show_filters, self.page == Page::Settings);
         if self.previous_menu != menu {
-            self.side_motion.begin(if menu.0 || menu.1 {
-                Slide::Filters
-            } else {
-                Slide::Library
-            });
+            self.side_motion.begin(Slide::Sidebar);
             self.previous_menu = menu;
         }
         let pose = self.side_motion.sample(ui.ctx());
-        let mut menu_ui = pose.child(ui, ui.available_rect_before_wrap());
-        menu_ui.multiply_opacity(intro.content_alpha());
-        let ui = &mut menu_ui;
         let busy = self.scanning.is_some();
-        let avail = (ui.available_height() - if busy { 154. } else { 66. }).max(100.);
-        ScrollArea::vertical()
-            .id_salt("nav")
-            .max_height(avail)
+        let show_card = busy || self.progress.showing_result(ui.ctx());
+        let bounds = ui.available_rect_before_wrap();
+        let height = if show_card { scan_card::HEIGHT } else { 42. };
+        let footer = r(
+            bounds.left(),
+            bounds.bottom() - height,
+            bounds.width(),
+            height,
+        );
+        let mut nav_bounds = bounds;
+        nav_bounds.max.y = footer.top() - if show_card { 12. } else { 24. };
+        let mut menu_ui = Pose::STILL.child(ui, nav_bounds);
+        menu_ui.multiply_opacity(intro.content_alpha());
+        let nav_scroll = ScrollArea::vertical()
+            .id_salt(("nav", menu))
+            .max_height(nav_bounds.height())
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if self.page == Page::Settings {
-                    if nav(ui, t, "Back", "\u{e72b}", false, false, intro) {
-                        self.back();
-                    }
-                    ui.add_space(6.);
-                    ui.separator();
-                    for (i, (title, symbol)) in [
-                        ("General", "\u{e713}"),
-                        ("Appearance", "\u{e790}"),
-                        ("Updates", "\u{e895}"),
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        if nav(ui, t, title, symbol, self.settings_tab == i, false, intro)
-                            && self.settings_tab != i
-                        {
-                            self.settings_tab = i;
-                            self.body_motion.begin(Slide::Tab);
+            .show(&mut menu_ui, |ui| {
+                pose.contents(ui, |ui| {
+                    if self.page == Page::Settings {
+                        if nav(ui, t, "Back", "\u{e72b}", false, false, intro) {
+                            self.back();
                         }
-                    }
-                } else if self.show_filters {
-                    self.filter_panel(ui);
-                } else {
-                    ui.add_space(18.);
-                    if nav(
-                        ui,
-                        t,
-                        "Home Dashboard",
-                        "\u{e80f}",
-                        self.page == Page::Home,
-                        false,
-                        intro,
-                    ) {
-                        self.navigate(Page::Home)
-                    }
-                    ui.separator();
-                    for (id, title) in self.lib.types() {
-                        ui.add_space(3.);
-                        ui.add(Label::new(bold(title, 15.)).truncate());
-                        for (engines, label, symbol) in [
-                            (false, "Projects", "\u{e8b7}"),
-                            (true, "Versions", "\u{e81e}"),
-                        ] {
-                            let page = Page::Grid(id.clone(), engines);
-                            if nav(ui, t, label, symbol, self.page == page, false, intro) {
-                                self.navigate(page);
+                        ui.add_space(6.);
+                        ui.separator();
+                        for (i, (title, symbol)) in [
+                            ("General", "\u{e713}"),
+                            ("Appearance", "\u{e790}"),
+                            ("Updates", "\u{e895}"),
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            if nav(ui, t, title, symbol, self.settings_tab == i, false, intro)
+                                && self.settings_tab != i
+                            {
+                                self.settings_tab = i;
+                                self.body_motion.begin(Slide::Tab);
                             }
                         }
-                    }
-                    if !busy {
-                        ui.add_space(5.);
+                    } else if self.show_filters {
+                        self.filter_panel(ui);
+                    } else {
+                        ui.add_space(18.);
                         if nav(
                             ui,
                             t,
-                            "Add User Projects",
-                            "\u{e710}",
-                            self.page == Page::Scan && self.form.targeted,
+                            "Home Dashboard",
+                            "\u{e80f}",
+                            self.page == Page::Home,
                             false,
                             intro,
                         ) {
-                            self.open_scan(true)
+                            self.navigate(Page::Home)
+                        }
+                        ui.separator();
+                        for (id, title) in self.lib.types() {
+                            ui.add_space(3.);
+                            ui.add(Label::new(bold(title, 15.)).truncate());
+                            for (engines, label, symbol) in [
+                                (false, "Projects", "\u{e8b7}"),
+                                (true, "Versions", "\u{e81e}"),
+                            ] {
+                                let page = Page::Grid(id.clone(), engines);
+                                if nav(ui, t, label, symbol, self.page == page, false, intro) {
+                                    self.navigate(page);
+                                }
+                            }
+                        }
+                        if !busy {
+                            ui.add_space(5.);
+                            if nav(
+                                ui,
+                                t,
+                                "Add User Projects",
+                                "\u{e710}",
+                                self.page == Page::Scan && self.form.targeted,
+                                false,
+                                intro,
+                            ) {
+                                self.open_scan(true)
+                            }
                         }
                     }
-                }
+                })
             });
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if let Some((_, ref task)) = self.scanning {
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 40.],
-                        primary(
-                            if task.cancelled() {
-                                "Stopping…"
-                            } else {
-                                "Stop scan"
-                            },
-                            c(0xb33636),
-                        ),
-                    )
-                    .clicked()
-                {
-                    task.stop();
-                }
-                let (counts, path) = self
-                    .progress
-                    .split_once('\n')
-                    .unwrap_or((&self.progress, ""));
-                ui.add(Label::new(RichText::new(path).small().color(t.dim)).truncate());
-                ui.label(RichText::new(counts).size(13.));
-            } else if !matches!(self.page, Page::Settings | Page::Scan)
-                && !self.show_filters
-                && nav(ui, t, "Deep Scan (All)", "\u{e8fe}", false, true, intro)
+        if show_card {
+            if nav_scroll.content_size.y
+                > nav_scroll.state.offset.y + nav_scroll.inner_rect.height() + 1.
             {
+                fade_menu_edge(ui.painter(), nav_scroll.inner_rect, t.root);
+            }
+            let stopping = self
+                .scanning
+                .as_ref()
+                .is_some_and(|(_, task)| task.cancelled());
+            if self.progress.show(ui, footer, t, stopping)
+                && let Some((_, task)) = &self.scanning
+            {
+                task.stop();
+                ui.ctx().request_repaint();
+            }
+        } else if !matches!(self.page, Page::Settings | Page::Scan) && !self.show_filters {
+            let mut button = pose.child(ui, footer);
+            if nav(
+                &mut button,
+                t,
+                "Deep Scan (All)",
+                "\u{e8fe}",
+                false,
+                true,
+                intro,
+            ) {
                 self.open_scan(false)
             }
-        });
+        }
     }
     fn shell(&mut self, ctx: &Context) {
         self.poll(ctx);
-        let welcome = self.welcome.is_some();
-        let intro = self.welcome.as_mut().map_or(Intro::DONE, |w| w.frame(ctx));
+        let welcome = self.welcome_prompt_open;
+        let intro = self.startup.as_mut().map_or(Intro::DONE, |w| w.frame(ctx));
+        if intro.settled() {
+            self.startup = None;
+        }
+        let locked = welcome || self.startup.is_some();
         let t = self.t;
         if intro.assembling(ctx, t) {
             return;
         }
-        if !welcome && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if !locked && ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.show_filters {
                 self.show_filters = false
             } else if !ctx.wants_keyboard_input() {
@@ -457,7 +478,7 @@ impl Launcher {
                     .inner_margin(Margin::symmetric(14, 17)),
             )
             .show(ctx, |ui| {
-                if welcome {
+                if locked {
                     ui.disable();
                     ui.set_opacity(1.);
                 }
@@ -466,7 +487,7 @@ impl Launcher {
         CentralPanel::default()
             .frame(Frame::new().fill(t.root))
             .show(ctx, |ui| {
-                if welcome {
+                if locked {
                     ui.disable();
                     ui.set_opacity(1.);
                 }
@@ -645,29 +666,25 @@ impl Launcher {
                     bounds.width() - 48.,
                     bounds.height() - y - 20.,
                 );
-                let grid_tab = self.body_motion.is_tab() && matches!(self.page, Page::Grid(..));
                 let pose = self.body_motion.sample(ctx);
-                let mut inner = if grid_tab { Pose::STILL } else { pose }.child(ui, area);
+                let mut inner = Pose::STILL.child(ui, area);
                 if let Page::Grid(id, engines) = self.page.clone() {
-                    self.grid(
-                        &mut inner,
-                        &id,
-                        engines,
-                        if grid_tab { pose } else { Pose::STILL },
-                    );
+                    self.grid(&mut inner, &id, engines, pose);
                 } else {
                     ScrollArea::vertical()
                         .id_salt(format!("{:?}-{}", self.page, self.settings_tab))
                         .auto_shrink([false, false])
                         .show(&mut inner, |ui| {
-                            ui.set_width(ui.available_width());
-                            match self.page.clone() {
-                                Page::Home => self.home(ui),
-                                Page::Detail(i, e) => self.detail(ui, i, e),
-                                Page::Scan => self.scan_form(ui),
-                                Page::Settings => self.settings(ui),
-                                _ => (),
-                            }
+                            pose.contents(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                match self.page.clone() {
+                                    Page::Home => self.home(ui),
+                                    Page::Detail(i, e) => self.detail(ui, i, e),
+                                    Page::Scan => self.scan_form(ui),
+                                    Page::Settings => self.settings(ui),
+                                    _ => (),
+                                }
+                            })
                         });
                 }
                 if go_back {
@@ -677,7 +694,7 @@ impl Launcher {
             });
         if welcome && let Some(progress) = intro.prompt() {
             self.welcome_prompt(ctx, progress);
-            if self.welcome.is_none() {
+            if !self.welcome_prompt_open {
                 self.body_motion.begin(Slide::Tab);
             }
         }

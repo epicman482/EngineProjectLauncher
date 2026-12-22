@@ -136,13 +136,15 @@ impl Launcher {
         });
         ui.add_space(10.);
         // The search bar is common to all grids. Only slide the results.
-        let mut results = slide.child(ui, ui.available_rect_before_wrap());
+        let mut results = Pose::STILL.child(ui, ui.available_rect_before_wrap());
         let ui = &mut results;
         if self.needs_filter {
             self.results = self.filters.indices(&self.lib, id, engines);
             self.needs_filter = false;
         }
         if self.results.is_empty() {
+            let mut empty = slide.child(ui, ui.available_rect_before_wrap());
+            let ui = &mut empty;
             ui.add_space(62.);
             ui.vertical_centered(|ui| {
                 if self.filters != Filters::default() {
@@ -185,6 +187,7 @@ impl Launcher {
         }
         let mut clicked = None;
         scroll.show_rows(ui, CARD_H, self.results.len().div_ceil(cols), |ui, rows| {
+            ui.multiply_opacity(slide.opacity);
             let width = ui.available_width();
             let w = (width - gap * (cols - 1) as f32) / cols as f32;
             for row in rows {
@@ -193,7 +196,8 @@ impl Launcher {
                     let Some(&i) = self.results.get(row * cols + col) else {
                         break;
                     };
-                    let rect = r(area.left() + col as f32 * (w + gap), area.top(), w, CARD_H);
+                    let rect = r(area.left() + col as f32 * (w + gap), area.top(), w, CARD_H)
+                        .translate(slide.offset);
                     let item = &self.lib.list(engines)[i];
                     if let Some(action) = card(ui, t, &mut self.images, rect, item, engines) {
                         clicked = Some((i, action))

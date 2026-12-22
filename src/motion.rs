@@ -8,8 +8,7 @@ pub enum Slide {
     Detail,
     Back,
     Settings,
-    Filters,
-    Library,
+    Sidebar,
 }
 
 #[derive(Clone, Copy)]
@@ -35,6 +34,16 @@ impl Pose {
         inner.multiply_opacity(self.opacity);
         inner
     }
+
+    /// Only move the contents of a scroll area. Its track, thumb, viewport
+    /// and scroll range stay at the same coordinates for the entire slide.
+    pub fn contents(self, ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
+        let bounds = ui.max_rect().translate(self.offset);
+        let mut content = ui.new_child(UiBuilder::new().max_rect(bounds));
+        content.multiply_opacity(self.opacity);
+        show(&mut content);
+        ui.advance_cursor_after_rect(content.min_rect().translate(-self.offset));
+    }
 }
 
 #[derive(Default)]
@@ -49,10 +58,6 @@ impl Transition {
         self.start = None;
     }
 
-    pub fn is_tab(&self) -> bool {
-        self.slide == Some(Slide::Tab)
-    }
-
     pub fn sample(&mut self, ctx: &Context) -> Pose {
         let Some(slide) = self.slide else {
             return Pose::STILL;
@@ -62,8 +67,7 @@ impl Transition {
             Slide::Detail => (vec2(24., 0.), 0.2),
             Slide::Back => (vec2(-14., 0.), 0.2),
             Slide::Settings => (vec2(0., 12.), 0.18),
-            Slide::Filters => (vec2(-18., 0.), 0.16),
-            Slide::Library => (vec2(18., 0.), 0.16),
+            Slide::Sidebar => (vec2(-18., 0.), 0.16),
         };
         let now = ctx.input(|i| i.time);
         let t = (now - *self.start.get_or_insert(now)) as f32 / duration;
@@ -124,6 +128,10 @@ impl Intro {
     const PROMPT: f32 = 1.19;
     const END: f32 = 1.45;
     pub const DONE: Self = Self(Self::END);
+
+    pub fn settled(self) -> bool {
+        self.0 >= Self::END
+    }
 
     pub fn content_alpha(self) -> f32 {
         ease((self.0 - Self::BUILD) / 0.28)

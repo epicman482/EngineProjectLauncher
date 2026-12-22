@@ -141,6 +141,24 @@ pub fn line(p: &Painter, xy: Pos2, width: f32, title: &str, id: FontId, col: Col
 pub fn icon(p: &Painter, at: Pos2, mark: &str, size: f32, col: Color32) {
     p.text(at, Align2::CENTER_CENTER, mark, font(size, "ico"), col);
 }
+/// Fade scrolling entries into the fixed scan area without covering the scrollbar.
+pub fn fade_menu_edge(p: &Painter, viewport: Rect, fill: Color32) {
+    let mut fade = Mesh::default();
+    let bottom = viewport.bottom() + 2.;
+    for (y, color) in [
+        (bottom - 26., Color32::TRANSPARENT),
+        (bottom - 3., fill),
+        (bottom, fill),
+    ] {
+        fade.colored_vertex(pos2(viewport.left(), y), color);
+        fade.colored_vertex(pos2(viewport.right(), y), color);
+    }
+    for i in [0, 2] {
+        fade.add_triangle(i, i + 1, i + 2);
+        fade.add_triangle(i + 1, i + 2, i + 3);
+    }
+    p.add(fade);
+}
 pub fn primary(label: &str, col: Color32) -> Button<'static> {
     Button::new(bold(label, 14.).color(Color32::WHITE))
         .fill(col)

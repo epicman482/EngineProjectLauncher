@@ -2,7 +2,7 @@ use crate::{
     app::{Launcher, Page},
     model::{self, Plugin, *},
     platform,
-    scan::{Scan, measure},
+    scan::{self, DriveStats, Scan, ScanEvent, measure},
     store::Store,
 };
 use egui::{Context, Event, Pos2, Rect, pos2, vec2};
@@ -317,17 +317,17 @@ fn welcome_once_and_replay() {
     assert!(app.form.paths.iter().all(|(_, checked)| !checked));
     let start = find_text(&out, "Start scan").unwrap();
     click(&ctx, &mut app, start.x, start.y);
-    assert!(app.welcome.is_some() && app.scanning.is_none());
+    assert!(app.welcome_prompt_open && app.scanning.is_none());
     let skip = find_text(&out, "Not now").unwrap();
     click(&ctx, &mut app, skip.x, skip.y);
-    assert!(app.welcome.is_none() && app.scanning.is_none());
+    assert!(!app.welcome_prompt_open && app.scanning.is_none());
     assert_eq!(app.page, Page::Home);
     drop(app);
     let (store, lib, notice) = Store::open(dir.path()).unwrap();
     assert!(!store.first_run);
     let ctx = Context::default();
     let mut app = Launcher::new(&ctx, store, lib, notice);
-    assert!(app.welcome.is_none());
+    assert!(!app.welcome_prompt_open);
     ctx.style_mut(|s| s.animation_time = 0.);
     app.navigate(Page::Settings);
     app.settings_tab = 1;
@@ -335,7 +335,7 @@ fn welcome_once_and_replay() {
     let replay = find_text(&out, "Replay welcome animation").unwrap();
     click(&ctx, &mut app, replay.x, replay.y);
     let out = timed(&ctx, &mut app, 0.1, vec![]);
-    assert!(app.welcome.is_some() && find_text(&out, "Scan for projects").is_some());
+    assert!(app.welcome_prompt_open && find_text(&out, "Scan for projects").is_some());
     assert!(app.scanning.is_none());
 }
 
@@ -360,7 +360,7 @@ fn welcome_skip_and_scan_selected_folder() {
     let out = timed(&ctx, &mut app, 0.14, vec![]);
     assert!(find_text(&out, "Scan for projects").is_some());
     timed(&ctx, &mut app, 0.16, vec![escape()]);
-    assert!(app.welcome.is_none() && app.scanning.is_none());
+    assert!(!app.welcome_prompt_open && app.scanning.is_none());
     app.start_welcome();
     app.form.paths = vec![(project.path().to_owned(), true)];
     timed(&ctx, &mut app, 0.2, vec![]);
@@ -368,7 +368,7 @@ fn welcome_skip_and_scan_selected_folder() {
     let out = timed(&ctx, &mut app, 1.9, vec![]);
     let start = find_text(&out, "Start scan").unwrap();
     click(&ctx, &mut app, start.x, start.y);
-    assert!(app.welcome.is_none());
+    assert!(!app.welcome_prompt_open);
     let timeout = std::time::Instant::now();
     while app.scanning.is_some() {
         assert!(timeout.elapsed() < std::time::Duration::from_secs(5));
@@ -386,6 +386,7 @@ fn stationary_title_and_search_during_tab_slide() {
     let ctx = Context::default();
     let mut app = Launcher::new(&ctx, store, sample(100), None);
     ctx.style_mut(|s| s.animation_time = 0.1);
+    timed(&ctx, &mut app, -2., vec![]);
     timed(&ctx, &mut app, 0., vec![]);
     app.navigate(Page::Grid(UE.into(), false));
     let first = timed(&ctx, &mut app, 0.01, vec![]);
@@ -436,6 +437,8 @@ fn navigation_and_virtualization() {
     let (s, _, _) = Store::open(base.path()).unwrap();
     let ctx = Context::default();
     let mut app = Launcher::new(&ctx, s, sample(10000), None);
+    timed(&ctx, &mut app, 0., vec![]);
+    timed(&ctx, &mut app, 1.6, vec![]);
     frame(&ctx, &mut app, 1270., 720., vec![]);
     frame(&ctx, &mut app, 1270., 720., vec![]);
     click(&ctx, &mut app, 80., 202.);
@@ -461,6 +464,330 @@ fn navigation_and_virtualization() {
     app.needs_filter = true;
     frame(&ctx, &mut app, 920., 570., vec![]);
     assert!(app.results.is_empty());
+}
+
+#[test]
+fn returning_profiles_replay_the_intro_without_a_prompt() {
+    let base = tempfile::tempdir().unwrap();
+    let (store, _, _) = Store::open(base.path()).unwrap();
+    store.save(&sample(12)).unwrap();
+    drop(store);
+    for _ in 0..2 {
+        let (store, lib, notice) = Store::open(base.path()).unwrap();
+        let ctx = Context::default();
+        let mut app = Launcher::new(&ctx, store, lib, notice);
+        ctx.style_mut(|s| s.animation_time = 0.1);
+        let opening = timed(&ctx, &mut app, 0., vec![]);
+        assert!(app.startup.is_some() && find_text(&opening, "Dashboard").is_none());
+        let dashboard = timed(&ctx, &mut app, 1.6, vec![]);
+        assert!(app.startup.is_none() && !app.welcome_prompt_open && app.scanning.is_none());
+        assert!(find_text(&dashboard, "Dashboard").is_some());
+        assert!(find_text(&dashboard, "Scan for projects").is_none());
+        assert_eq!(app.lib.projects.len(), 12);
+    }
+}
+
+#[test]
+fn returning_to_library_slides_the_menu_and_grid_from_opposite_sides() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _, _) = Store::open(dir.path()).unwrap();
+    let ctx = Context::default();
+    let mut lib = sample(100);
+    lib.plugins = vec![custom(); 4];
+    let mut app = Launcher::new(&ctx, store, lib, None);
+    ctx.style_mut(|s| s.animation_time = 0.1);
+    timed(&ctx, &mut app, 0., vec![]);
+    app.navigate(Page::Grid(UE.into(), false));
+    timed(&ctx, &mut app, 2., vec![]);
+    timed(&ctx, &mut app, 2.5, vec![]);
+    app.navigate(Page::Settings);
+    timed(&ctx, &mut app, 3., vec![]);
+    app.back();
+    let enter = timed(&ctx, &mut app, 4., vec![]);
+    let settled = timed(&ctx, &mut app, 4.4, vec![]);
+    for (text, dx) in [
+        ("Home Dashboard", -18.),
+        ("Ashfall", 16.),
+        ("Filters", 0.),
+        ("Unreal Engine Projects", 0.),
+    ] {
+        let start = find_text(&enter, text).unwrap();
+        let end = find_text(&settled, text).unwrap();
+        assert!(
+            (start.x - end.x - dx).abs() < 1.,
+            "{text}: {start:?} -> {end:?}"
+        );
+        assert_eq!(start.y, end.y);
+    }
+}
+
+fn scanning_fixture(ctx: &Context, store: Store) -> Launcher {
+    let mut lib = sample(100);
+    for i in 0..5 {
+        lib.plugins.push(Plugin {
+            plugin_id: format!("custom_{i}"),
+            engine_name: format!("Plugin {i}"),
+            ..custom()
+        });
+    }
+    let mut app = Launcher::new(ctx, store, lib, None);
+    app.startup = None;
+    app.page = Page::Grid(UE.into(), false);
+    app.scanning = Some((
+        Scan::default(),
+        scan::worker(ctx, |stop, _| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(Default::default())
+        }),
+    ));
+    app.progress.update(
+        ScanEvent::Drives(vec![
+            "Drive C:".into(),
+            "Drive D:".into(),
+            "Drive M:".into(),
+        ]),
+        0.,
+    );
+    for (index, percent, folders, projects, editors) in [
+        (1, 38, 1_243_810, 98, 2),
+        (2, 11, 100_000_000, 234, 12),
+        (0, 64, 42_685, 137, 4),
+    ] {
+        app.progress.update(
+            ScanEvent::Update(
+                index,
+                DriveStats {
+                    percent: Some(percent),
+                    folders,
+                    projects,
+                    editors,
+                },
+            ),
+            0.,
+        );
+    }
+    app
+}
+
+#[test]
+fn scan_card_is_stable_and_can_be_paged_and_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _, _) = Store::open(dir.path()).unwrap();
+    let ctx = Context::default();
+    let mut app = scanning_fixture(&ctx, store);
+    ctx.style_mut(|s| s.animation_time = 0.1);
+    let initial = timed(&ctx, &mut app, 0., vec![]);
+    let center = find_text(&initial, "Drive C:").unwrap();
+    let stop = find_text(&initial, "Stop scan").unwrap();
+    for i in 1..=30 {
+        app.progress.update(
+            ScanEvent::Update(
+                i % 3,
+                DriveStats {
+                    percent: Some(31),
+                    folders: 1000 + i,
+                    projects: 58,
+                    editors: 1,
+                },
+            ),
+            i as f64 / 10.,
+        );
+        let out = timed(&ctx, &mut app, i as f64 / 10., vec![]);
+        assert_eq!(find_text(&out, "Drive C:"), Some(center));
+        assert_eq!(find_text(&out, "Stop scan"), Some(stop));
+    }
+    timed(&ctx, &mut app, 4., vec![]);
+    let next = timed(&ctx, &mut app, 4.5, vec![]);
+    assert_eq!(find_text(&next, "Drive D:"), Some(center));
+    assert!(find_text(&next, "1,028").is_some());
+    click(&ctx, &mut app, 36., center.y);
+    let previous = timed(&ctx, &mut app, 5., vec![]);
+    assert_eq!(find_text(&previous, "Drive C:"), Some(center));
+    app.show_filters = true;
+    let filters = timed(&ctx, &mut app, 5.1, vec![]);
+    assert_eq!(find_text(&filters, "Stop scan"), Some(stop));
+    click(&ctx, &mut app, stop.x, stop.y);
+    assert!(
+        app.scanning
+            .as_ref()
+            .is_none_or(|(_, task)| task.cancelled())
+    );
+}
+
+#[test]
+fn scan_rotation_skips_inactive_drives_and_releases_the_footer_after_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _, _) = Store::open(dir.path()).unwrap();
+    let ctx = Context::default();
+    let mut app = scanning_fixture(&ctx, store);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let totals = DriveStats {
+        percent: Some(100),
+        folders: 12_345,
+        projects: 10,
+        editors: 2,
+    };
+    app.progress.update(ScanEvent::Update(0, totals), 0.);
+    app.progress
+        .update(ScanEvent::Update(1, DriveStats::default()), 0.);
+    let first = timed(&ctx, &mut app, 0., vec![]);
+    assert!(find_text(&first, "Drive C:").is_some());
+    for time in [4., 8.] {
+        let out = timed(&ctx, &mut app, time, vec![]);
+        assert!(find_text(&out, "Drive M:").is_some());
+    }
+    app.scanning = None;
+    app.progress.complete(totals, 9.);
+    let done = timed(&ctx, &mut app, 9., vec![]);
+    for label in ["All drives", "100%", "12,345", "Done"] {
+        assert!(find_text(&done, label).is_some(), "{label}");
+    }
+    let after = timed(&ctx, &mut app, 10.7, vec![]);
+    assert!(find_text(&after, "All drives").is_none());
+    assert!(find_text(&after, "Deep Scan (All)").is_some());
+}
+
+#[test]
+fn volume_reports_one_final_snapshot_for_overlapping_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = fixture(dir.path());
+    let mut messages = Vec::new();
+    let batch = plan
+        .run(&AtomicBool::new(false), &mut |e| messages.push(e))
+        .unwrap();
+    assert!(matches!(&messages[0],ScanEvent::Drives(names) if names.len()==1));
+    assert!(matches!(&messages[1],ScanEvent::Update(0,s) if s.percent==Some(0)));
+    let Some(ScanEvent::Update(0, last)) = messages.last() else {
+        panic!("missing drive summary")
+    };
+    assert_eq!(last.percent, Some(100));
+    assert_eq!(
+        (last.folders, last.projects, last.editors),
+        (batch.dirs, 3, 4)
+    );
+}
+
+#[test]
+fn counts_are_isolated_on_parallel_volumes() {
+    // Use two disposable subfolders only. This exercises the parallel path
+    // when the build checkout is on a different drive from the OS temp dir.
+    let os = tempfile::tempdir().unwrap();
+    let build = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let root = |path: &Path| key(&text(path.ancestors().last().unwrap()));
+    let a = root(os.path());
+    let b = root(build.path());
+    if a == b {
+        eprintln!("Temp and checkout share one volume, parallel test skipped");
+        return;
+    }
+    touch(os.path(), "Alpha/Alpha.uproject", "{}");
+    touch(build.path(), "Beta/Beta.uproject", "{}");
+    touch(build.path(), "Gamma/Gamma.uproject", "{}");
+    touch(build.path(), "Unity_6/Editor/Unity.exe", "");
+    let plan = Scan {
+        roots: vec![
+            build.path().into(),
+            os.path().into(),
+            build.path().join("Beta"),
+        ],
+        engines: true,
+        ..Default::default()
+    };
+    let mut messages = vec![];
+    let batch = plan
+        .run(&AtomicBool::new(false), &mut |msg| messages.push(msg))
+        .unwrap();
+    let ScanEvent::Drives(names) = &messages[0] else {
+        panic!("missing drive list")
+    };
+    eprintln!("Parallel scan of test folders on {names:?}");
+    assert_eq!(names.len(), 2);
+    let mut stats = [DriveStats::default(); 2];
+    for msg in &messages[1..] {
+        let ScanEvent::Update(i, s) = msg else {
+            panic!("drive order changed")
+        };
+        assert!(s.percent >= stats[*i].percent);
+        stats[*i] = *s;
+    }
+    let first = usize::from(a > b);
+    assert_eq!(
+        stats[first],
+        DriveStats {
+            percent: Some(100),
+            folders: 2,
+            projects: 1,
+            editors: 0
+        }
+    );
+    assert_eq!(
+        stats[1 - first],
+        DriveStats {
+            percent: Some(100),
+            folders: 5,
+            projects: 2,
+            editors: 1
+        }
+    );
+    assert_eq!(
+        (
+            batch.dirs,
+            batch.found.projects.len(),
+            batch.found.engines.len()
+        ),
+        (7, 3, 1)
+    );
+}
+
+#[test]
+#[ignore = "Renders the scan card on DirectX 12"]
+fn capture_scan_card() {
+    fs::create_dir_all("screenshots").unwrap();
+    let mut frames = [
+        ("progress", 1270, 720, true, 1.),
+        ("progress-small", 920, 570, true, 4.5),
+        ("progress-light", 920, 570, false, 8.5),
+    ]
+    .map(|(name, w, h, dark, time)| (format!("screenshots/{name}.png"), w, h, dark, time))
+    .to_vec();
+    if std::env::var_os("EPL_CAPTURE_SEQUENCE").is_some() {
+        fs::create_dir_all("target/scan-frames").unwrap();
+        for i in 0..48 {
+            let time = (i / 16 + 1) as f64 * 4. + (i % 16) as f64 / 50.;
+            frames.push((
+                format!("target/scan-frames/{i:03}.png"),
+                1270,
+                720,
+                true,
+                time,
+            ));
+        }
+    }
+    for (path, w, h, dark, time) in frames {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _, _) = Store::open(dir.path()).unwrap();
+        store.settings.is_dark_mode = dark;
+        let ctx = Context::default();
+        let mut app = scanning_fixture(&ctx, store);
+        ctx.style_mut(|s| s.animation_time = 0.1);
+        let mut out = egui::FullOutput::default();
+        for instant in [0., 0.5, 4., 4.5, 8., 8.5, 12., time]
+            .into_iter()
+            .filter(|x| *x <= time)
+        {
+            out.append(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32))),
+                    time: Some(instant),
+                    ..Default::default()
+                },
+                |ctx| app.render_test(ctx),
+            ));
+        }
+        crate::graphics::capture(&ctx, out, w, h, &path);
+    }
 }
 #[test]
 #[ignore = "Requires DirectX 12 and writes optional preview PNGs"]

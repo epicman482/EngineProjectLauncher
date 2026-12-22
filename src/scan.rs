@@ -27,12 +27,35 @@ pub struct Batch {
     pub skipped: usize,
     protected: HashSet<String>,
 }
-pub struct Worker<T> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DriveStats {
+    /// None while queued. Only a finished volume may report 100.
+    pub percent: Option<u8>,
+    pub folders: usize,
+    pub projects: usize,
+    pub editors: usize,
+}
+impl DriveStats {
+    pub fn snapshot(batch: &Batch, percent: u8) -> Self {
+        Self {
+            percent: Some(percent),
+            folders: batch.dirs,
+            projects: batch.found.projects.len(),
+            editors: batch.found.engines.len(),
+        }
+    }
+}
+#[derive(Debug)]
+pub enum ScanEvent {
+    Drives(Vec<String>),
+    Update(usize, DriveStats),
+}
+pub struct Worker<T, P = String> {
     cancel: Arc<AtomicBool>,
     pub rx: Receiver<Result<T>>,
-    pub status: Receiver<String>,
+    pub status: Receiver<P>,
 }
-impl<T> Worker<T> {
+impl<T, P> Worker<T, P> {
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -40,15 +63,15 @@ impl<T> Worker<T> {
         self.cancel.load(Ordering::Relaxed)
     }
 }
-impl<T> Drop for Worker<T> {
+impl<T, P> Drop for Worker<T, P> {
     fn drop(&mut self) {
         self.stop()
     }
 }
-pub fn worker<T: Send + 'static>(
+pub fn worker<T: Send + 'static, P: Send + 'static>(
     ctx: &egui::Context,
-    job: impl FnOnce(&AtomicBool, &mut dyn FnMut(String)) -> Result<T> + Send + 'static,
-) -> Worker<T> {
+    job: impl FnOnce(&AtomicBool, &mut dyn FnMut(P)) -> Result<T> + Send + 'static,
+) -> Worker<T, P> {
     let ctx = ctx.clone();
     let (tx, rx) = mpsc::channel();
     let (messages, status) = mpsc::channel();
@@ -184,7 +207,11 @@ impl Scan {
     pub fn includes(&self, id: &str) -> bool {
         self.target.as_deref().is_none_or(|v| v == id)
     }
-    pub fn run(&self, cancel: &AtomicBool, report: &mut dyn FnMut(String)) -> Result<Batch> {
+    pub fn run(&self, cancel: &AtomicBool, report: &mut dyn FnMut(ScanEvent)) -> Result<Batch> {
+        ensure!(
+            !self.roots.is_empty(),
+            "Select at least one drive or directory."
+        );
         // Keep work on the same volume sequential. At most four volumes are read at once.
         let mut volumes = std::collections::BTreeMap::<String, Vec<PathBuf>>::new();
         for dir in &self.roots {
@@ -194,23 +221,38 @@ impl Scan {
                 .or_default()
                 .push(dir.clone());
         }
-        if volumes.len() <= 1 {
-            return self.volume(cancel, report);
+        let labels = volumes
+            .keys()
+            .enumerate()
+            .map(|(index, volume)| {
+                let drive = volume.trim_start_matches(r"\\?\");
+                if drive.len() == 2 && drive.ends_with(':') {
+                    format!("Drive {}", drive.to_uppercase())
+                } else {
+                    format!("Share {}", index + 1)
+                }
+            })
+            .collect();
+        report(ScanEvent::Drives(labels));
+        if volumes.len() == 1 {
+            return self.volume(cancel, &mut |stats| report(ScanEvent::Update(0, stats)));
         }
         let volumes: Vec<_> = volumes.into_values().collect();
         let mut combined = Batch::default();
-        for chunk in volumes.chunks(4) {
+        const MAX_PARALLEL: usize = 4;
+        for (group, chunk) in volumes.chunks(MAX_PARALLEL).enumerate() {
             ensure!(!cancel.load(Ordering::Relaxed), "Scan cancelled");
             std::thread::scope(|scope| -> Result<()> {
                 let (tx, rx) = mpsc::channel();
                 let mut handles = vec![];
-                for roots in chunk {
+                for (slot, roots) in chunk.iter().enumerate() {
+                    let index = group * MAX_PARALLEL + slot;
                     let mut job = self.clone();
                     job.roots = roots.clone();
                     let tx = tx.clone();
                     handles.push(scope.spawn(move || {
-                        job.volume(cancel, &mut |msg| {
-                            let _ = tx.send(msg);
+                        job.volume(cancel, &mut |stats| {
+                            let _ = tx.send(ScanEvent::Update(index, stats));
                         })
                     }));
                 }
@@ -233,12 +275,9 @@ impl Scan {
         }
         Ok(combined)
     }
-    fn volume(&self, cancel: &AtomicBool, report: &mut dyn FnMut(String)) -> Result<Batch> {
-        ensure!(
-            !self.roots.is_empty(),
-            "Select at least one drive or directory."
-        );
+    fn volume(&self, cancel: &AtomicBool, report: &mut dyn FnMut(DriveStats)) -> Result<Batch> {
         let mut result = Batch::default();
+        report(DriveStats::snapshot(&result, 0));
         let ue = self.includes(UE);
         let unity = self.includes(UNITY);
         let aliases = if ue && self.engines {
@@ -263,20 +302,33 @@ impl Scan {
             }
         }
         let mut last = Instant::now();
+        let mut update = |batch: &Batch, fraction: f64| {
+            if last.elapsed() >= Duration::from_millis(160) {
+                report(DriveStats::snapshot(
+                    batch,
+                    ((fraction * 100.) as u8).min(99),
+                ));
+                last = Instant::now();
+            }
+        };
         let mut roots = self.roots.clone();
         roots.sort_by_key(|p| p.components().count());
-        let mut done: Vec<PathBuf> = vec![];
+        let mut unique: Vec<PathBuf> = vec![];
         for root in roots {
-            if done.iter().any(|d| inside(&text(&root), &text(d))) {
-                continue;
+            if !unique.iter().any(|d| inside(&text(&root), &text(d))) {
+                unique.push(root)
             }
+        }
+        let count = unique.len() as f64;
+        let mut completed = 0.;
+        for (index, root) in unique.into_iter().enumerate() {
+            ensure!(!cancel.load(Ordering::Relaxed), "Scan cancelled");
             ensure!(
                 root.is_absolute() && !reparse(&root.symlink_metadata()?) && root.is_dir(),
                 "Use a real local folder or drive as the scan root."
             );
-            report(format!("Scanning {}", root.display()));
-            let mut pending = vec![root.clone()];
-            while let Some(dir) = pending.pop() {
+            let mut pending = vec![(root.clone(), (index + 1) as f64 / count)];
+            while let Some((dir, end)) = pending.pop() {
                 ensure!(!cancel.load(Ordering::Relaxed), "Scan cancelled");
                 let entries = match fs::read_dir(&dir) {
                     Ok(d) => d,
@@ -285,12 +337,17 @@ impl Scan {
                     }
                     Err(_) => {
                         result.protect(&dir);
+                        completed = end;
                         continue;
                     }
                 };
                 result.dirs += 1;
-                for entry in entries {
+                let start = pending.len();
+                for (i, entry) in entries.enumerate() {
                     ensure!(!cancel.load(Ordering::Relaxed), "Scan cancelled");
+                    if i > 0 && i % 128 == 0 {
+                        update(&result, completed);
+                    }
                     let Ok(entry) = entry else {
                         result.protect(&dir);
                         continue;
@@ -343,7 +400,7 @@ impl Scan {
                             ));
                         }
                         if !skip(&filename) {
-                            pending.push(entry.path());
+                            pending.push((entry.path(), end));
                         } else {
                             result.protected.insert(key(&text(&entry.path())));
                         }
@@ -384,19 +441,24 @@ impl Scan {
                         }
                     }
                 }
-                if last.elapsed() >= Duration::from_millis(120) {
-                    report(format!(
-                        "{} folders  ·  {} projects  ·  {} editors\n{}",
-                        result.dirs,
-                        result.found.projects.len(),
-                        result.found.engines.len(),
-                        dir.display()
-                    ));
-                    last = Instant::now();
+                // Each selected root owns an equal interval. Divide its remaining
+                // share among the children in depth-first visit order. This
+                // estimates completed branches without a second walk or a
+                // denominator that jumps every time we discover more folders.
+                let children = &mut pending[start..];
+                if children.is_empty() {
+                    completed = end;
+                } else {
+                    let share = (end - completed) / children.len() as f64;
+                    for (i, (_, boundary)) in children.iter_mut().enumerate() {
+                        *boundary = end - i as f64 * share;
+                    }
                 }
+                update(&result, completed);
             }
-            done.push(root)
         }
+        ensure!(!cancel.load(Ordering::Relaxed), "Scan cancelled");
+        report(DriveStats::snapshot(&result, 100));
         Ok(result)
     }
     pub fn merge(&self, lib: &mut Catalog, batch: Batch) {

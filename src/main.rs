@@ -9,6 +9,7 @@ mod model;
 mod motion;
 mod platform;
 mod scan;
+mod scan_card;
 mod store;
 #[cfg(test)]
 mod tests;

@@ -102,7 +102,8 @@ impl Launcher {
                     });
             });
         if start || skip || response.should_close() {
-            self.welcome = None;
+            self.welcome_prompt_open = false;
+            self.startup = None;
             if start {
                 let result = self.begin_scan(ctx);
                 self.feedback(result);
@@ -163,7 +164,7 @@ impl Launcher {
             plan.plugins.push(p);
         }
         let thread = plan.clone();
-        self.progress = "Preparing scan…".into();
+        self.progress = Default::default();
         self.message = None;
         self.scanning = Some((
             plan,
